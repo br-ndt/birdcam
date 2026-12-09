@@ -1,30 +1,40 @@
 # /etc/birdcam/config.toml -- recorder settings (the fleet ingest box; e.g. the Pi 5).
-# The recorder pulls camera nodes over RTSP, records the main stream with `ffmpeg -c copy`
-# (no re-encode), and runs motion detection on the detect substream. Two things are NOT here:
+# The recorder pulls each camera node's stream ONCE, copies it to a rolling ring of short
+# segments (the node's H.264 verbatim, with the node's audio muxed in), and decodes that one
+# stream a single time for motion. A motion event keeps the overlapping segments -- so pre-roll
+# before the motion is free -- and concatenates them with `ffmpeg -c copy` into the clip. Two
+# things are NOT here:
 #   - rotation: set per-camera in the web UI, persisted to <captures>/.rotation
 #   - the auth token: BIRDCAM_TOKEN, in /etc/birdcam/env
 # Seeded once by the installer and never overwritten.
 #
 # Camera-only keys (low_res / high_res / fps / lens_position / mic_device / video_bitrate /
-# record_audio) do nothing here -- the recorder never opens a camera. Leave them out.
+# record_audio) do nothing here -- the recorder never opens a camera. low_res IS reused: it sets
+# the resolution of the local motion-detection tap. Leave the rest out.
 
 # --- which node to pull (REQUIRED) ---
-rtsp_main   = "rtsp://CHANGE-ME:8554/cam"   # node main stream (full-res H.264). rtsp_main is
+rtsp_main  = "rtsp://CHANGE-ME:8554/cam"    # node main stream (full-res H.264). rtsp_main is
                                             # mandatory; without it the recorder won't start.
-rtsp_detect = ""                            # low-res detect substream, e.g.
-                                            # "rtsp://CHANGE-ME:8554/cam-lo". Empty = run motion
-                                            # on the full main stream (heavier decode). Enable the
-                                            # `cam-lo` path in the node's mediamtx.yml, then set it.
-rtsp_audio  = ""                            # optional audio-only path, e.g.
+rtsp_audio = ""                             # optional audio-only path, e.g.
                                             # "rtsp://CHANGE-ME:8554/cam-audio". Empty = silent
-                                            # clips. Recorded in parallel and muxed in at finalize;
-                                            # if it's ever unreachable the clip just comes out silent.
+                                            # clips. Pulled alongside the video and muxed straight
+                                            # into the segments; if it's ever unreachable, clips
+                                            # just come out silent.
+# rtsp_detect is GONE: the recorder now tees one local decode for motion instead of pulling a
+# second node substream, so you can delete the `cam-lo` path from the node's mediamtx.yml.
 
 # --- motion / clips ---
-motion_threshold = 5000     # changed pixels needed to trigger
-quiet_seconds    = 3        # stop the clip after this many seconds of no motion
+motion_threshold = 5000     # changed pixels needed to trigger (tap runs at low_res, default 640x480)
+quiet_seconds    = 3        # close the event after this many seconds of no motion
 max_clip_seconds = 120
-record_cooldown  = 5        # wait this long after a failed/skipped clip before retrying
+record_cooldown  = 5        # wait this long after an event before starting another
+
+# --- segment ring (single-pull tee) ---
+segment_seconds = 4         # target segment length; real cuts land on the node's keyframes (IDRPeriod)
+ring_seconds    = 120       # rolling pre-roll buffer kept on disk
+preroll_seconds = 5         # lead-in included before motion start in a saved clip
+av_offset       = 0.0       # seconds; shifts audio vs video to dial out any constant A/V skew
+                            # (+ve delays audio). Tune on real hardware if sound leads/lags.
 
 # --- live stream ---
 stream_fps     = 10
@@ -34,5 +44,5 @@ thumb_width    = 320
 # --- web + housekeeping ---
 port                = 5000
 heartbeat_timeout   = 30     # seconds without a frame before the watchdog restarts ingest
-min_free_mb         = 500    # below this, prune old clips before recording
+min_free_mb         = 500    # below this, prune old clips before starting an event
 retention_target_mb = 1000   # prune down to roughly this

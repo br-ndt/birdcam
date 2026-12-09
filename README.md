@@ -15,7 +15,7 @@ This project is built for the Raspberry Pi family running Raspberry
 Pi OS (or other Debian-based distros). It depends on `picamera2` for 
 camera access, which is Pi-specific. Porting to other hardware (USB 
 webcams, IP cameras) is doable but not currently supported — the 
-camera abstraction in `birdcam.py` would need to be factored out.
+camera abstraction in `src/birdcam/camera.py` would need to be factored out.
 
 System dependencies (`apt`, `systemd`, `alsa-utils`, `ffmpeg`) are 
 standard on Debian-based Linux but would need translation for other 
@@ -66,7 +66,7 @@ Note the card number (e.g. `card 2`). Add/Edit `/etc/birdcam/config.toml` and up
 ```bash
 # make sure your virtual environment is activated
 source .venv/bin/activate
-BIRDCAM_TOKEN=abc123 python3 birdcam.py
+BIRDCAM_TOKEN=abc123 .venv/bin/birdcam-standalone
 ```
 
 Visit `http://{hostname}:5000/stream.mjpg` and you should see the silent live video of your camera. Wave hello!

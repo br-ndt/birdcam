@@ -93,6 +93,17 @@ RECORD_AUDIO        = CONFIG.get("record_audio", True)    # false -> video-only 
 
 # --- recorder (RTSP ingest) only ---
 RTSP_MAIN   = CONFIG.get("rtsp_main", "")     # node main stream, e.g. "rtsp://sarkos:8554/cam"
-RTSP_DETECT = CONFIG.get("rtsp_detect", "")   # low-res detect substream; falls back to RTSP_MAIN if empty
 RTSP_AUDIO  = CONFIG.get("rtsp_audio", "")    # optional audio-only path, e.g. "rtsp://sarkos:8554/cam-audio";
                                               # empty = silent clips (the node has no audio stream)
+RTSP_DETECT = CONFIG.get("rtsp_detect", "")   # DEPRECATED: the recorder now tees one local decode for motion
+                                              # instead of pulling a second node substream. Unused; kept so an
+                                              # old config doesn't error. You can drop cam-lo on the node.
+
+# Single-pull tee / segment ring (recorder). The node's stream is pulled ONCE; ffmpeg copies it to
+# rolling segments (audio muxed in, re-encoded) and simultaneously decodes a scaled tap for motion.
+# A motion event keeps the segments overlapping it (pre-roll is free) and concatenates them with -c copy.
+SEGMENT_SECONDS = CONFIG.get("segment_seconds", 4)    # target segment length; real cuts land on keyframes
+RING_SECONDS    = CONFIG.get("ring_seconds", 120)     # how much rolling pre-roll buffer to retain on disk
+PREROLL_SECONDS = CONFIG.get("preroll_seconds", 5)    # lead-in included before motion start in a saved clip
+AV_OFFSET       = CONFIG.get("av_offset", 0.0)        # seconds; maps to ffmpeg -itsoffset on the audio input
+                                                      # (+ve delays audio) to dial out any constant A/V skew

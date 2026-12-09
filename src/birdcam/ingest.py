@@ -1,8 +1,23 @@
-"""Recorder ingest engine. Pulls a camera node's low-res detect substream for motion + the
-live stream, and records the node's already-encoded H.264 main stream straight to disk with
-`ffmpeg -c copy` -- no decode, no re-encode. Reuses the shared motion detector and the shared
-finaliser; the only new thing versus the standalone is that frames come off RTSP and the clip
-is produced by an ffmpeg subprocess instead of the local hardware encoder. No picamera2."""
+"""Recorder ingest engine: single-pull tee with a rolling segment ring.
+
+The node's stream is pulled exactly ONCE. A single ffmpeg per node decodes that stream one time
+and produces two outputs at once:
+
+  1. a rolling ring of short segments on local disk -- the node's H.264 copied verbatim (no
+     re-encode) with the node's audio muxed in alongside it, so each segment already carries
+     synced A/V the way the user asked: pitch A+V at the recorder, let the recorder mux.
+  2. a scaled raw-video tap piped to this process for motion detection (the decode the Pi 5 does
+     cheaply, replacing the old second RTSP pull and the cam-lo node substream).
+
+A motion event simply *keeps* the segments that overlap it -- which means pre-roll before the
+motion started is free, because those segments are already on disk -- and concatenates them with
+`-c copy` into the final clip. Old segments outside the ring are pruned continuously.
+
+This replaces the previous design (OpenCV detect pull + a separate record ffmpeg pull + an audio
+sidecar pull, muxed at finalize), which opened multiple connections to the node and muxed audio
+after the fact. Everything from a finished mp4 onward (thumbnail, retention, listing) is unchanged
+and still lives in recording.py. No picamera2.
+"""
 import subprocess
 import threading
 from datetime import datetime
@@ -10,120 +25,199 @@ from pathlib import Path
 from time import sleep, time
 
 import cv2
+import numpy as np
 
 from birdcam import state, recording
 from birdcam.motion import detect_motion
 from birdcam.config import (
-    RTSP_MAIN, RTSP_DETECT, RTSP_AUDIO, STREAM_FPS, STREAM_QUALITY, MOTION_THRESHOLD,
+    RTSP_MAIN, RTSP_AUDIO, LOW_RES, STREAM_FPS, STREAM_QUALITY, MOTION_THRESHOLD,
     QUIET_SECONDS, MAX_CLIP_SECONDS, RECORD_COOLDOWN, MIN_FREE_MB, CAPTURE_DIR, TMP_DIR,
+    SEGMENT_SECONDS, RING_SECONDS, PREROLL_SECONDS, AV_OFFSET,
 )
 
-
-def _start_record(main_url, working_path):
-    """Record the node's H.264 main stream to disk without touching the pixels. ffmpeg owns
-    the RTSP pull + mp4 mux; we just start it and stop it. stdin is a pipe so we can send a
-    graceful 'q' on stop (which lets ffmpeg write the moov atom and leave a playable file)."""
-    return subprocess.Popen(
-        ["ffmpeg", "-y", "-loglevel", "error",
-         "-rtsp_transport", "tcp", "-i", main_url,
-         "-c", "copy", "-f", "mp4", working_path],
-        stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    )
+SEG_DIR = TMP_DIR / "seg"
+DETECT_W, DETECT_H = LOW_RES
+FRAME_BYTES = DETECT_W * DETECT_H * 3
 
 
-def _start_audio_record(audio_url, working_audio):
-    """Pull the node's audio-only RTSP path to disk as ADTS AAC -- a streamable container that
-    stays usable even if the process is killed (no moov atom to finalise). Runs independently
-    of the video pull, so if audio is down the clip just comes out silent instead of failing.
-    The node already encodes AAC, so this copies, never re-encodes."""
-    return subprocess.Popen(
-        ["ffmpeg", "-y", "-loglevel", "error",
-         "-rtsp_transport", "tcp", "-i", audio_url,
-         "-vn", "-c:a", "copy", "-f", "adts", working_audio],
-        stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    )
+# --------------------------------------------------------------------------- ffmpeg
+
+def _build_cmd(record_enabled):
+    """One ffmpeg, one decode of the node stream.
+
+    record_enabled -> segment ring (video copied + audio re-encoded AAC, muxed) PLUS the detector
+    tap. Not enabled -> just the detector tap, so the live view keeps working with no disk writes.
+    The audio input carries -itsoffset AV_OFFSET so a constant A/V skew can be tuned out of config.
+    Audio is re-encoded (not copied) on purpose: MediaMTX's live RTSP timestamps start negative and
+    a stream-copy drops packets on that basis; re-encoding regenerates clean timestamps. Trivial CPU
+    on the Pi 5, never on the node.
+    """
+    cmd = ["ffmpeg", "-loglevel", "error", "-nostdin",
+           "-rtsp_transport", "tcp", "-i", RTSP_MAIN]
+    if record_enabled and RTSP_AUDIO:
+        cmd += ["-itsoffset", str(AV_OFFSET), "-rtsp_transport", "tcp", "-i", RTSP_AUDIO]
+
+    if record_enabled:
+        seg = ["-map", "0:v:0"]
+        if RTSP_AUDIO:
+            seg += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "128k"]
+        seg += ["-c:v", "copy",
+                "-f", "segment", "-segment_time", str(SEGMENT_SECONDS),
+                "-reset_timestamps", "1", str(SEG_DIR / "seg_%05d.mp4")]
+        cmd += seg
+
+    # detector tap: scaled raw bgr24 frames on stdout (always present, in both modes)
+    cmd += ["-map", "0:v:0", "-an", "-s", f"{DETECT_W}x{DETECT_H}",
+            "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
+    return cmd
 
 
-def _stop_proc(proc, graceful):
-    if proc is None:
-        return
-    try:
-        if graceful:
-            proc.communicate(input=b"q", timeout=5)   # 'q' lets ffmpeg write the mp4 moov atom
-        else:
-            proc.terminate()
-            proc.wait(timeout=5)
-    except (subprocess.TimeoutExpired, OSError):
+def _read_frame(stdout):
+    """Read exactly one raw bgr24 frame from the tap, or None at end-of-stream."""
+    buf = bytearray()
+    while len(buf) < FRAME_BYTES:
+        chunk = stdout.read(FRAME_BYTES - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return np.frombuffer(bytes(buf), np.uint8).reshape((DETECT_H, DETECT_W, 3))
+
+
+# --------------------------------------------------------------------------- segment ring
+
+def _reset_seg_dir():
+    SEG_DIR.mkdir(parents=True, exist_ok=True)
+    for p in SEG_DIR.glob("seg_*.mp4"):
         try:
-            proc.kill()
+            p.unlink()
         except OSError:
             pass
 
 
-def _stop_and_finalize(video_proc, audio_proc, working_video, working_audio, final_path):
-    """Stop both recorders, mux the audio sidecar into the video if we captured any, then hand
-    the finished file to the shared finaliser. Runs on a background thread so the detect loop
-    keeps delivering frames."""
-    _stop_proc(video_proc, graceful=True)    # mp4 needs the graceful 'q' to finalise
-    _stop_proc(audio_proc, graceful=False)   # ADTS is fine to just terminate
-    source = working_video
-    have_audio = (working_audio and Path(working_audio).exists()
-                  and Path(working_audio).stat().st_size > 0)
-    if working_video and have_audio:
-        muxed = str(TMP_DIR / (Path(final_path).stem + ".muxed.mp4"))
+def _scan_segments(seg_times):
+    """List the ring as ordered records: {idx, path, start, end}. `start` is when we first observed
+    the file appear (sub-second, good enough given whole-second pre-roll margins); `end` is the next
+    segment's start, or None for the segment ffmpeg is still writing. A segment is COMPLETE iff a
+    newer one exists (end is not None) -- only complete segments are ever assembled or pruned."""
+    found = []
+    for p in SEG_DIR.glob("seg_*.mp4"):
+        try:
+            idx = int(p.stem.split("_")[1])
+        except (IndexError, ValueError):
+            continue
+        if p not in seg_times:
+            seg_times[p] = time()          # observed appearance == segment start
+        found.append((idx, p))
+    found.sort()
+    segs = []
+    for i, (idx, p) in enumerate(found):
+        end = seg_times[found[i + 1][1]] if i + 1 < len(found) else None
+        segs.append({"idx": idx, "path": p, "start": seg_times[p], "end": end})
+    return segs
+
+
+def _prune_ring(segs, keep_floor):
+    """Delete COMPLETE segments that ended before keep_floor (outside the ring / no longer needed)."""
+    for s in segs:
+        if s["end"] is not None and s["end"] < keep_floor:
+            try:
+                s["path"].unlink()
+            except OSError:
+                pass
+
+
+def _segments_for_window(segs, w0, w1):
+    """Complete segments overlapping [w0, w1], in order. seg covers [start, end); it overlaps when
+    start < w1 and end > w0."""
+    return [s for s in segs
+            if s["end"] is not None and s["start"] < w1 and s["end"] > w0]
+
+
+def _assemble(seg_paths, final_path):
+    """Concatenate the kept segments (-c copy) into a working mp4, then hand it to the shared
+    finaliser (thumbnail + atomic rename). Runs on a background thread so detection never stalls."""
+    stem = Path(final_path).stem
+    listfile = TMP_DIR / f"{stem}.concat.txt"
+    working = TMP_DIR / f"{stem}.part"
+    try:
+        listfile.write_text("".join(f"file '{p.resolve()}'\n" for p in seg_paths))
         rc = subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error", "-i", working_video, "-i", working_audio,
-             "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-shortest", "-f", "mp4", muxed]
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+             "-i", str(listfile), "-c", "copy", "-f", "mp4", str(working)],
         ).returncode
-        if rc == 0 and Path(muxed).exists() and Path(muxed).stat().st_size > 0:
-            recording._cleanup(working_video)
-            source = muxed
-        else:
-            print(f"WARNING: audio mux failed ({rc}); keeping silent video", flush=True)
-            recording._cleanup(muxed)
-    recording.finalize_clip(source, final_path)
-    recording._cleanup(working_audio)
+        if rc != 0:
+            print(f"ingest: concat failed ({rc}) for {Path(final_path).name}; discarding", flush=True)
+            recording._cleanup(working)
+            return
+        recording.finalize_clip(str(working), final_path)
+    except OSError as e:
+        print(f"ingest: assemble error for {Path(final_path).name}: {e!r}", flush=True)
+        recording._cleanup(working)
+    finally:
+        recording._cleanup(listfile)
 
 
-def _detect_loop(cap):
-    """Run motion + recording off one open detect stream. Returns when the stream ends so the
-    caller can reconnect."""
+# --------------------------------------------------------------------------- detect + record loop
+
+def _run_tap(proc, record_enabled):
+    """Drive motion, the live view, and (when record_enabled) the segment ring off one raw tap.
+
+    Returns when the tap ends (ffmpeg died / RTSP dropped) or the recording master switch flips,
+    so the caller can relaunch ffmpeg in the right mode. Any pending clip is flushed synchronously
+    before returning, because relaunch wipes the ring.
+    """
+    stdout = proc.stdout
     prev_frame = None
-    recording_now = False
-    record_started_at = 0.0
-    last_motion_at = 0.0
     last_stream_update = 0.0
-    rec_proc = None
-    audio_proc = None
-    working_path = None
-    working_audio = None
-    final_path = None
-    finalize_th = None
-    record_cooldown_until = 0.0
+    seg_times = {}            # path -> observed start time, persisted across this tap's lifetime
 
-    def end_recording():
-        nonlocal recording_now, rec_proc, audio_proc, working_path, working_audio, final_path, finalize_th, prev_frame
-        finalize_th = threading.Thread(
-            target=_stop_and_finalize,
-            args=(rec_proc, audio_proc, working_path, working_audio, final_path), daemon=True,
-        )
-        finalize_th.start()
-        recording_now = False
-        rec_proc = None
-        audio_proc = None
-        working_path = None
-        working_audio = None
-        final_path = None
-        prev_frame = None
+    event_active = False
+    event_start = 0.0
+    last_motion_at = 0.0
+    cooldown_until = 0.0
+    pending = []             # list of {w0, w1, close_idx, clip} awaiting their last segment to finalise
+
+    def close_event(now, segs):
+        nonlocal event_active
+        close_idx = max((s["idx"] for s in segs), default=-1)
+        ts = datetime.fromtimestamp(event_start).strftime("%Y%m%d_%H%M%S")
+        pending.append({
+            "w0": event_start - PREROLL_SECONDS,
+            "w1": now,
+            "close_idx": close_idx,                       # clip is ready once a newer segment exists
+            "clip": f"{CAPTURE_DIR}/clip_{ts}.mp4",
+        })
+        event_active = False
         state.set_state(recording=False, recording_filename=None, recording_started_at=None)
 
+    def flush_pending(segs, block):
+        """Assemble any pending clips whose closing segment is now complete. block=True forces all
+        of them through synchronously (used right before we tear the ring down)."""
+        still = []
+        for ev in pending:
+            ready = block or any(s["idx"] > ev["close_idx"] for s in segs)
+            if not ready:
+                still.append(ev)
+                continue
+            paths = [s["path"] for s in _segments_for_window(segs, ev["w0"], ev["w1"])]
+            if not paths:
+                print(f"ingest: no segments for {Path(ev['clip']).name}; discarding", flush=True)
+                continue
+            if block:
+                _assemble(paths, ev["clip"])
+            else:
+                threading.Thread(target=_assemble, args=(paths, ev["clip"]), daemon=True).start()
+        pending[:] = still
+
     while True:
-        ok, frame = cap.read()
-        if not ok:
-            print("ingest: detect stream ended", flush=True)
-            if recording_now:
-                end_recording()
-            return
+        if state.recording_enabled() != record_enabled:
+            break                                          # mode changed; relaunch in the new mode
+
+        frame = _read_frame(stdout)
+        if frame is None:
+            print("ingest: tap ended", flush=True)
+            break
+
         try:
             state.beat()
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -135,94 +229,89 @@ def _detect_loop(cap):
                 state.set_state(last_motion_at=now)
 
             if now - last_stream_update > 1.0 / STREAM_FPS:
-                ok2, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, STREAM_QUALITY])
-                if ok2:
+                ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, STREAM_QUALITY])
+                if ok:
                     state.set_jpeg(buf.tobytes())
                 last_stream_update = now
 
-            if recording_now:
-                if rec_proc is not None and rec_proc.poll() is not None:
-                    # the recording ffmpeg exited on its own (stream dropped, etc.)
-                    print("ingest: recorder ffmpeg exited; stopping clip", flush=True)
-                    end_recording()
-                    record_cooldown_until = now + RECORD_COOLDOWN
-                elif not state.recording_enabled():
-                    print("recording disabled; stopping current clip", flush=True)
-                    end_recording()
+            if not record_enabled:
+                continue                                   # live view + motion only; no ring
+
+            segs = _scan_segments(seg_times)
+
+            if event_active:
+                if motion:
+                    last_motion_at = now
+                quiet_for = now - last_motion_at
+                recorded_for = now - event_start
+                if quiet_for >= QUIET_SECONDS or recorded_for >= MAX_CLIP_SECONDS:
+                    reason = "max length" if recorded_for >= MAX_CLIP_SECONDS else "quiet"
+                    print(f"event closed ({reason}, {recorded_for:.1f}s)", flush=True)
+                    close_event(now, segs)
+                    cooldown_until = now + RECORD_COOLDOWN
+            elif motion and now >= cooldown_until:
+                free = recording.free_mb()
+                if free < MIN_FREE_MB:
+                    free = recording.enforce_retention()
+                if free < MIN_FREE_MB:
+                    print(f"low disk: {free:.0f} MB free, not starting event", flush=True)
+                    cooldown_until = now + RECORD_COOLDOWN
                 else:
-                    if motion:
-                        last_motion_at = now
-                    quiet_for = now - last_motion_at
-                    recorded_for = now - record_started_at
-                    if quiet_for >= QUIET_SECONDS or recorded_for >= MAX_CLIP_SECONDS:
-                        reason = "max length" if recorded_for >= MAX_CLIP_SECONDS else "quiet"
-                        print(f"stopped ({reason}, {recorded_for:.1f}s)", flush=True)
-                        end_recording()
-            else:
-                finalize_done = finalize_th is None or not finalize_th.is_alive()
-                if motion and state.recording_enabled() and now >= record_cooldown_until and finalize_done:
-                    free = recording.free_mb()
-                    if free < MIN_FREE_MB:
-                        free = recording.enforce_retention()
-                    if free < MIN_FREE_MB:
-                        print(f"low disk: {free:.0f} MB free, skipping recording", flush=True)
-                        record_cooldown_until = now + RECORD_COOLDOWN
-                    else:
-                        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        final_path = f"{CAPTURE_DIR}/clip_{timestamp}.mp4"
-                        working_path = str(TMP_DIR / f"clip_{timestamp}.part")
-                        try:
-                            rec_proc = _start_record(RTSP_MAIN, working_path)
-                        except OSError as e:
-                            print(f"ingest: failed to start recorder: {e!r}", flush=True)
-                            rec_proc = None
-                            working_path = None
-                            working_audio = None
-                            final_path = None
-                            record_cooldown_until = now + RECORD_COOLDOWN
-                        else:
-                            audio_proc = None
-                            working_audio = None
-                            if RTSP_AUDIO:
-                                working_audio = str(TMP_DIR / f"clip_{timestamp}.aac")
-                                try:
-                                    audio_proc = _start_audio_record(RTSP_AUDIO, working_audio)
-                                except OSError as e:
-                                    print(f"ingest: audio recorder failed to start: {e!r}", flush=True)
-                                    audio_proc = None
-                                    working_audio = None
-                            record_started_at = now
-                            last_motion_at = now
-                            recording_now = True
-                            state.set_state(
-                                recording=True,
-                                recording_filename=f"clip_{timestamp}.mp4",
-                                recording_started_at=now,
-                            )
-                            print(f"motion: {motion_pixels} pixels, recording -> clip_{timestamp}.mp4", flush=True)
+                    event_active = True
+                    event_start = now
+                    last_motion_at = now
+                    ts = datetime.fromtimestamp(now).strftime("%Y%m%d_%H%M%S")
+                    state.set_state(recording=True, recording_filename=f"clip_{ts}.mp4",
+                                    recording_started_at=now)
+                    print(f"motion: {motion_pixels} px, event started -> clip_{ts}.mp4", flush=True)
+
+            flush_pending(segs, block=False)
+
+            keep_floor = now - RING_SECONDS
+            if event_active:
+                keep_floor = min(keep_floor, event_start - PREROLL_SECONDS)
+            for ev in pending:
+                keep_floor = min(keep_floor, ev["w0"])     # never prune a pending clip's segments
+            _prune_ring(segs, keep_floor)
+
         except Exception as e:
             print(f"ingest iteration error: {e!r}", flush=True)
-            if recording_now:
-                end_recording()
+
+    # leaving this tap: assemble whatever is in flight before the ring is wiped on relaunch
+    if record_enabled:
+        segs = _scan_segments(seg_times)
+        if event_active:
+            close_event(time(), segs)
+        flush_pending(segs, block=True)
 
 
 def run():
-    """Open the detect stream and run the loop, reconnecting if the feed drops."""
+    """Launch ffmpeg, run the tap, and relaunch on death (RTSP drop) or a recording-switch flip.
+    Each launch starts from a clean ring so a stale or differently-encoded segment can't leak in."""
     if not RTSP_MAIN:
         raise SystemExit(
             "recorder needs rtsp_main in /etc/birdcam/config.toml "
             "(e.g. rtsp_main = \"rtsp://sarkos:8554/cam\")"
         )
-    detect_url = RTSP_DETECT or RTSP_MAIN
-    print(f"ingest: detect={detect_url}  record={RTSP_MAIN}  audio={RTSP_AUDIO or '(none)'}", flush=True)
+    print(f"ingest: pull={RTSP_MAIN}  audio={RTSP_AUDIO or '(none)'}  "
+          f"detect={DETECT_W}x{DETECT_H}  segs={SEGMENT_SECONDS}s ring={RING_SECONDS}s", flush=True)
     while True:
-        cap = cv2.VideoCapture(detect_url)
-        if not cap.isOpened():
-            print(f"ingest: cannot open {detect_url}; retrying in 2s", flush=True)
+        record_enabled = state.recording_enabled()
+        _reset_seg_dir()
+        try:
+            proc = subprocess.Popen(_build_cmd(record_enabled),
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    stdin=subprocess.DEVNULL, bufsize=0)
+        except OSError as e:
+            print(f"ingest: cannot start ffmpeg: {e!r}; retrying in 2s", flush=True)
             sleep(2)
             continue
         try:
-            _detect_loop(cap)
+            _run_tap(proc, record_enabled)
         finally:
-            cap.release()
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         sleep(1)
