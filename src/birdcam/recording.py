@@ -9,7 +9,12 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from birdcam.config import CAPTURE_DIR, THUMB_DIR, THUMB_WIDTH, RETENTION_TARGET_MB
+from birdcam.config import (
+    RETENTION_TARGET_MB,
+    THUMB_WIDTH,
+    camera_capture_dir,
+    camera_thumbnail_dir,
+)
 
 
 def _cleanup(*paths):
@@ -33,30 +38,32 @@ def generate_thumbnail(clip_path, thumb_path):
     return result.returncode == 0 and thumb_path.exists()
 
 
-def free_mb():
-    return shutil.disk_usage(CAPTURE_DIR).free / (1024 * 1024)
+def free_mb(camera_id=None):
+    return shutil.disk_usage(camera_capture_dir(camera_id)).free / (1024 * 1024)
 
 
-def enforce_retention():
+def enforce_retention(camera_id=None):
     """Delete oldest clips (+ thumbnails) until free space is back above the target. Returns
     the resulting free MB. A no-op when there's already room."""
-    if free_mb() >= RETENTION_TARGET_MB:
-        return free_mb()
-    for clip in sorted(CAPTURE_DIR.glob("clip_*.mp4"), key=lambda p: p.stat().st_mtime):
-        if free_mb() >= RETENTION_TARGET_MB:
+    capture_dir = camera_capture_dir(camera_id)
+    thumb_dir = camera_thumbnail_dir(camera_id)
+    if free_mb(camera_id) >= RETENTION_TARGET_MB:
+        return free_mb(camera_id)
+    for clip in sorted(capture_dir.glob("clip_*.mp4"), key=lambda p: p.stat().st_mtime):
+        if free_mb(camera_id) >= RETENTION_TARGET_MB:
             break
         try:
             clip.unlink()
-            thumb = THUMB_DIR / (clip.stem + ".jpg")
+            thumb = thumb_dir / (clip.stem + ".jpg")
             if thumb.exists():
                 thumb.unlink()
             print(f"retention: pruned {clip.name}", flush=True)
         except OSError:
             pass
-    return free_mb()
+    return free_mb(camera_id)
 
 
-def finalize_clip(working_path, final_path):
+def finalize_clip(working_path, final_path, camera_id=None):
     """Given a COMPLETE mp4 at working_path, build its thumbnail and atomically rename into
     place so the UI only ever sees a finished, playable file. Discards an empty/missing
     working file rather than publishing a broken clip."""
@@ -67,7 +74,9 @@ def finalize_clip(working_path, final_path):
         print(f"WARNING: no video for {Path(final_path).name}; discarding", flush=True)
         _cleanup(working_path)
         return
-    generate_thumbnail(working_path, THUMB_DIR / (Path(final_path).stem + ".jpg"))
+    thumb_dir = camera_thumbnail_dir(camera_id)
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    generate_thumbnail(working_path, thumb_dir / (Path(final_path).stem + ".jpg"))
     try:
         os.rename(working_path, final_path)
         print(f"saved -> {Path(final_path).name}", flush=True)
@@ -85,10 +94,10 @@ def is_valid_clip_name(filename):
     return True
 
 
-def list_clips(page=1, per_page=10):
+def list_clips(page=1, per_page=10, camera_id=None):
     """Return (clips_for_page, total_count) as (name, datetime, size_mb), newest first."""
     clips = []
-    for f in CAPTURE_DIR.glob("clip_*.mp4"):
+    for f in camera_capture_dir(camera_id).glob("clip_*.mp4"):
         try:
             stem = f.stem.replace("clip_", "")
             dt = datetime.strptime(stem, "%Y%m%d_%H%M%S")

@@ -1,14 +1,14 @@
-import { withToken } from './api'
+import { withCamera } from './cameraApi'
 import VideoPlayer from './VideoPlayer'
 
-function ClipCard({ clip, onDelete, isBatchDeleting, toggleMarkForBatchDelete, markedForBatchDelete, isFavorite, toggleFavorite, rotation }) {
+function ClipCard({ clip, cameraId, onDelete, isBatchDeleting, toggleMarkForBatchDelete, markedForBatchDelete, isFavorite, toggleFavorite, rotation }) {
   return (
     <div className="clip">
       <div className="meta">
-        <span>{clip.display_time} · {clip.size_mb} MB</span>
+        <span>{clip.display_time} <span className="meta-separator">·</span> {clip.size_mb} MB</span>
       </div>
       <VideoPlayer 
-        src={withToken(`/clips/${clip.name}`)} 
+        src={withCamera(`/clips/${encodeURIComponent(clip.name)}`, cameraId)}
         clipName={clip.name}
         onDelete={onDelete}
         isBatchDeleting={isBatchDeleting}

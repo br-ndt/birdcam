@@ -12,16 +12,26 @@
 # record_audio) do nothing here -- the recorder never opens a camera. low_res IS reused: it sets
 # the resolution of the local motion-detection tap. Leave the rest out.
 
-# --- which node to pull (REQUIRED) ---
-rtsp_main  = "rtsp://CHANGE-ME:8554/cam"    # node main stream (full-res H.264). rtsp_main is
-                                            # mandatory; without it the recorder won't start.
-rtsp_audio = ""                             # optional audio-only path, e.g.
-                                            # "rtsp://CHANGE-ME:8554/cam-audio". Empty = silent
-                                            # clips. Pulled alongside the video and muxed straight
-                                            # into the segments; if it's ever unreachable, clips
-                                            # just come out silent.
-# rtsp_detect is GONE: the recorder now tees one local decode for motion instead of pulling a
-# second node substream, so you can delete the `cam-lo` path from the node's mediamtx.yml.
+# --- camera nodes (at least one required) ---
+# IDs must be unique and use lowercase letters, numbers, "_" or "-". Each camera has independent
+# live view, rotation, recording enable/disable, and clip library. Shared motion/segment settings
+# below apply to every camera. The first camera continues using captures/ for existing clips;
+# additional cameras store clips in captures/<id>/.
+[[cameras]]
+id = "yard"
+name = "Yard"
+rtsp_main = "rtsp://CHANGE-ME:8554/cam"       # full-res H.264 stream
+rtsp_audio = ""                               # optional audio-only stream; empty = silent clips
+
+# Add another camera by repeating this block with a unique id/name and its own RTSP URLs:
+# [[cameras]]
+# id = "feeder"
+# name = "Feeder"
+# rtsp_main = "rtsp://ANOTHER-NODE:8554/cam"
+# rtsp_audio = "rtsp://ANOTHER-NODE:8554/cam-audio"
+#
+# Existing single-camera configs using top-level rtsp_main / rtsp_audio remain supported.
+# rtsp_detect is no longer used: motion detection comes from a local decode of each main stream.
 
 # --- motion / clips ---
 motion_threshold = 5000     # changed pixels needed to trigger (tap runs at low_res, default 640x480)

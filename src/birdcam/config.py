@@ -4,6 +4,7 @@ resolved (a missing token is fatal). Keep this import-light -- no cv2, flask, or
 so the leanest entrypoint pulls only what it needs."""
 import logging
 import os
+import re
 from pathlib import Path
 
 try:
@@ -67,6 +68,98 @@ def load_config():
 ensure_dirs()
 CONFIG = load_config()
 
+def _load_cameras():
+    configured = CONFIG.get("cameras")
+    if configured is None:
+        configured = [{
+            "id": "default",
+            "name": CONFIG["name"],
+            "rtsp_main": CONFIG.get("rtsp_main", ""),
+            "rtsp_audio": CONFIG.get("rtsp_audio", ""),
+        }]
+    if not isinstance(configured, list) or not configured:
+        raise SystemExit("`cameras` must be a non-empty array of camera tables")
+
+    cameras = []
+    seen = set()
+    for index, item in enumerate(configured):
+        if not isinstance(item, dict):
+            raise SystemExit(f"`cameras` entry {index + 1} must be a table")
+        camera_id = item.get("id")
+        name = item.get("name")
+        rtsp_main = item.get("rtsp_main", "")
+        rtsp_audio = item.get("rtsp_audio", "")
+        if not isinstance(camera_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", camera_id):
+            raise SystemExit(f"`cameras` entry {index + 1} needs a lowercase id using letters, numbers, _ or -")
+        if camera_id in seen:
+            raise SystemExit(f"Duplicate camera id: {camera_id}")
+        if not isinstance(name, str) or not name.strip():
+            raise SystemExit(f"`cameras.{camera_id}` needs a non-empty name")
+        if not isinstance(rtsp_main, str) or not rtsp_main:
+            raise SystemExit(f"`cameras.{camera_id}` needs rtsp_main")
+        if not isinstance(rtsp_audio, str):
+            raise SystemExit(f"`cameras.{camera_id}` rtsp_audio must be a string")
+        seen.add(camera_id)
+        cameras.append({
+            "id": camera_id,
+            "name": name.strip(),
+            "rtsp_main": rtsp_main,
+            "rtsp_audio": rtsp_audio,
+        })
+    return cameras
+
+
+CAMERAS = _load_cameras()
+CAMERAS_BY_ID = {camera["id"]: camera for camera in CAMERAS}
+
+
+def get_camera(camera_id):
+    """Return a configured camera or raise KeyError for unknown ids."""
+    return CAMERAS_BY_ID[camera_id]
+
+
+def _resolve_camera_id(camera_id):
+    return camera_id if camera_id is not None else CAMERAS[0]["id"]
+
+
+def camera_capture_dir(camera_id):
+    """Keep the original single-camera files in place for the first configured camera."""
+    camera_id = _resolve_camera_id(camera_id)
+    if camera_id == CAMERAS[0]["id"]:
+        path = CAPTURE_DIR
+    else:
+        path = CAPTURE_DIR / camera_id
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def camera_thumbnail_dir(camera_id):
+    path = camera_capture_dir(camera_id) / ".thumbnails"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def camera_segment_dir(camera_id):
+    camera_id = _resolve_camera_id(camera_id)
+    if camera_id == CAMERAS[0]["id"]:
+        return TMP_DIR / "seg"
+    return TMP_DIR / camera_id / "seg"
+
+
+def camera_recording_flag(camera_id):
+    camera_id = _resolve_camera_id(camera_id)
+    if camera_id == CAMERAS[0]["id"]:
+        return RECORDING_FLAG_FILE
+    return camera_capture_dir(camera_id) / ".recording_enabled"
+
+
+def camera_rotation_file(camera_id):
+    camera_id = _resolve_camera_id(camera_id)
+    if camera_id == CAMERAS[0]["id"]:
+        return ROTATION_FILE
+    return camera_capture_dir(camera_id) / ".rotation"
+
+
 # --- capture / detection (shared) ---
 LOW_RES             = tuple(CONFIG.get("low_res", (640, 480)))
 HIGH_RES            = tuple(CONFIG.get("high_res", (1920, 1080)))
@@ -92,9 +185,8 @@ VIDEO_BITRATE       = CONFIG.get("video_bitrate", "4M")   # H264Encoder bitrate;
 RECORD_AUDIO        = CONFIG.get("record_audio", True)    # false -> video-only (skips the mic probe)
 
 # --- recorder (RTSP ingest) only ---
-RTSP_MAIN   = CONFIG.get("rtsp_main", "")     # node main stream, e.g. "rtsp://sarkos:8554/cam"
-RTSP_AUDIO  = CONFIG.get("rtsp_audio", "")    # optional audio-only path, e.g. "rtsp://sarkos:8554/cam-audio";
-                                              # empty = silent clips (the node has no audio stream)
+RTSP_MAIN   = CAMERAS[0]["rtsp_main"]
+RTSP_AUDIO  = CAMERAS[0]["rtsp_audio"]
 RTSP_DETECT = CONFIG.get("rtsp_detect", "")   # DEPRECATED: the recorder now tees one local decode for motion
                                               # instead of pulling a second node substream. Unused; kept so an
                                               # old config doesn't error. You can drop cam-lo on the node.

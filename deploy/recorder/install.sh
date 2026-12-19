@@ -29,7 +29,7 @@ echo ">> host config in /etc/birdcam (seeded once, never clobbered)"
 sudo mkdir -p /etc/birdcam
 if [ ! -f /etc/birdcam/config.toml ]; then
   sudo install -m 0644 "$SCRIPT_DIR/config.example.toml" /etc/birdcam/config.toml
-  echo "   wrote /etc/birdcam/config.toml -- EDIT IT: set rtsp_main (and rtsp_detect) for your node(s)"
+  echo "   wrote /etc/birdcam/config.toml -- EDIT IT: configure one [[cameras]] block per node"
 else
   echo "   /etc/birdcam/config.toml exists, left as-is"
 fi

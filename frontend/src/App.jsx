@@ -1,5 +1,6 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useMemo } from 'react'
 import { withToken } from './api'
+import { withCamera } from './cameraApi'
 import { rotationStyles } from './rotation'
 import './App.css'
 import logo from './assets/logo.png'
@@ -8,337 +9,540 @@ import Pagination from './Pagination'
 
 const POLL_INTERVAL_MS = 10000
 
+function StreamTile({ camera, status, focused, onFocus }) {
+  const [aspect, setAspect] = useState(4 / 3)
+  const rotation = status?.rotation ?? 0
+  const { wrapper, media } = rotationStyles(rotation, aspect)
+
+  return (
+    <article className={`stream-tile${focused ? ' focused' : ''}`}>
+      <header className="stream-tile-header">
+        <div className="stream-name">
+          <span className={`live-indicator${status?.stream_online ? '' : ' offline'}`} aria-hidden="true" />
+          <h3>{camera.name}</h3>
+        </div>
+        <span className={`stream-state${status?.recording ? ' recording' : ''}${status?.stream_online ? '' : ' offline'}`}>
+          {status?.recording ? 'Recording' : status?.stream_online ? 'Live' : 'Connecting'}
+        </span>
+      </header>
+      <div className="stream-stage" style={wrapper}>
+        <img
+          className="live"
+          style={media}
+          src={withToken(camera.stream_url || `/stream.mjpg/${encodeURIComponent(camera.id)}`)}
+          alt={`Live view: ${camera.name}`}
+          onLoad={(event) => {
+            const { naturalWidth, naturalHeight } = event.currentTarget
+            if (naturalWidth && naturalHeight) setAspect(naturalWidth / naturalHeight)
+          }}
+        />
+      </div>
+      <footer className="stream-tile-footer">
+        <span>{focused ? 'Selected camera' : 'Live view'}</span>
+        <button className="button button-subtle" onClick={() => onFocus(camera.id)}>
+          {focused ? 'Viewing' : 'Focus'}
+        </button>
+      </footer>
+    </article>
+  )
+}
+
+function favoriteKey(clip, cameras) {
+  const cameraId = clip.cameraId || cameras[0]?.id || 'default'
+  return `${cameraId}:${clip.name}`
+}
+
 export default function App() {
+  const [cameras, setCameras] = useState([])
+  const [selectedCameraId, setSelectedCameraId] = useState('')
+  const [cameraStates, setCameraStates] = useState({})
+  const [viewMode, setViewMode] = useState(() => (
+    localStorage.getItem('birdcam_view_mode') === 'grid' ? 'grid' : 'single'
+  ))
   const [clips, setClips] = useState([])
   const [total, setTotal] = useState(0)
   const [totalPages, setTotalPages] = useState(1)
   const [page, setPage] = useState(() => {
-    const params = new URLSearchParams(window.location.search)
-    return Math.max(1, parseInt(params.get('page') || '1', 10))
+    const parsed = Number.parseInt(new URLSearchParams(window.location.search).get('page') || '1', 10)
+    return Number.isFinite(parsed) ? Math.max(1, parsed) : 1
   })
   const [isBatchDeleting, setIsBatchDeleting] = useState(false)
   const [markedForBatchDelete, setMarkedForBatchDelete] = useState(new Set())
   const [showFavoritesOnly, setShowFavoritesOnly] = useState(false)
-  const [recordingState, setRecordingState] = useState(false)
-  const [rotation, setRotation] = useState(0)
-  const [rotationLoading, setRotationLoading] = useState(true)
-  const [rotationSaving, setRotationSaving] = useState(false)
-  const [liveAspect, setLiveAspect] = useState(4 / 3)
-
+  const [error, setError] = useState('')
   const [favorites, setFavorites] = useState(() => {
     try {
       const saved = localStorage.getItem('birdcam_favorites')
-      return saved ? JSON.parse(saved) : []
+      const parsed = saved ? JSON.parse(saved) : []
+      return Array.isArray(parsed) ? parsed : []
     } catch {
       return []
     }
   })
 
+  const selectedCamera = cameras.find((camera) => camera.id === selectedCameraId) || cameras[0]
+  const selectedStatus = selectedCamera ? cameraStates[selectedCamera.id] : undefined
+
   useEffect(() => {
     localStorage.setItem('birdcam_favorites', JSON.stringify(favorites))
   }, [favorites])
 
-  const toggleFavorite = useCallback((clip) => {
-    setFavorites(prev => {
-      const exists = prev.some(f => f.name === clip.name)
-      if (exists) {
-        return prev.filter(f => f.name !== clip.name)
-      } else {
-        return [...prev, clip]
-      }
-    })
-  }, [])
+  useEffect(() => {
+    localStorage.setItem('birdcam_view_mode', viewMode)
+  }, [viewMode])
 
-  const toggleMarkForBatchDelete = useCallback((name) => {
-    setMarkedForBatchDelete(prev => {
-      const newSet = new Set(prev)
-      if (newSet.has(name)) {
-        newSet.delete(name)
-      } else {
-        newSet.add(name)
-      }
-      return newSet
-    })
-  }, [])
-
-  const fetchRecordingState = useCallback(async () => {
-    try {
-      const res = await fetch(withToken('/api/recording'))
-      if (!res.ok) return
-      const data = await res.json()
-      setRecordingState((data.recording_enabled === true || data.recording_enabled === "true"))
-      return data.recording
-    } catch (e) {
-      console.error('fetch failed', e)
-    }
-  }, []);
+  const refreshCameraStates = useCallback(async () => {
+    if (cameras.length === 0) return
+    const results = await Promise.all(cameras.map(async (camera) => {
+      const response = await fetch(withCamera('/api/status', camera.id))
+      if (!response.ok) throw new Error(`Could not load ${camera.name} status (HTTP ${response.status})`)
+      const status = await response.json()
+      return [camera.id, { ...status, stream_online: status.stream_online ?? true }]
+    }))
+    setCameraStates((current) => ({
+      ...current,
+      ...Object.fromEntries(results),
+    }))
+  }, [cameras])
 
   const fetchClips = useCallback(async (pageToFetch) => {
+    if (!selectedCameraId || showFavoritesOnly) return
     try {
-      const res = await fetch(withToken(`/api/clips?page=${pageToFetch}`))
-      if (!res.ok) return
-      const data = await res.json()
-      if (pageToFetch > data.total_pages) {
+      const response = await fetch(withCamera(`/api/clips?page=${pageToFetch}`, selectedCameraId))
+      if (!response.ok) throw new Error(`Could not load clips (HTTP ${response.status})`)
+      const data = await response.json()
+      if (pageToFetch > data.total_pages && data.total_pages > 0) {
         setPage(data.total_pages)
         return
       }
       setClips(data.clips)
       setTotal(data.total)
-      setTotalPages(data.total_pages)
-    } catch (e) {
-      console.error('fetch failed', e)
+      setTotalPages(Math.max(1, data.total_pages))
+      setError('')
+    } catch (fetchError) {
+      setError(fetchError.message)
     }
+  }, [selectedCameraId, showFavoritesOnly])
+
+  useEffect(() => {
+    let active = true
+    fetch(withToken('/api/cameras'))
+      .then((response) => {
+        if (response.status === 404) {
+          return fetch(withToken('/api/status')).then((legacyResponse) => {
+            if (!legacyResponse.ok) {
+              throw new Error(`Could not load cameras (HTTP ${response.status})`)
+            }
+            return legacyResponse.json().then((status) => ({
+              cameras: [{ id: 'default', name: status.name || 'Camera', stream_url: '/stream.mjpg' }],
+              legacyStatus: status,
+            }))
+          })
+        }
+        if (!response.ok) throw new Error(`Could not load cameras (HTTP ${response.status})`)
+        return response.json()
+      })
+      .then((data) => {
+        if (!Array.isArray(data.cameras) || data.cameras.length === 0) {
+          throw new Error('No cameras are configured.')
+        }
+        if (!active) return
+        setCameras(data.cameras)
+        if (data.legacyStatus) {
+          setCameraStates({
+            default: { ...data.legacyStatus, stream_online: true },
+          })
+        }
+        setSelectedCameraId((current) => data.cameras.some((camera) => camera.id === current)
+          ? current
+          : data.cameras[0].id)
+      })
+      .catch((fetchError) => {
+        if (active) setError(fetchError.message)
+      })
+    return () => { active = false }
   }, [])
 
-  const toggleRecording = useCallback(async () => {
-    try {
-      const newState = !recordingState
-      const res = await fetch(withToken('/api/recording'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: newState }),
-      })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const data = await res.json()
-      setRecordingState(data.recording_enabled === true || data.recording_enabled === "true")
-    } catch (e) {
-      console.error('toggle recording failed', e)
+  useEffect(() => {
+    if (!cameras.length) return undefined
+    let active = true
+    const load = async () => {
+      const results = await Promise.all(cameras.map(async (camera) => {
+        const response = await fetch(withCamera('/api/status', camera.id))
+        if (!response.ok) throw new Error(`Could not load ${camera.name} status (HTTP ${response.status})`)
+        const status = await response.json()
+        return [camera.id, { ...status, stream_online: status.stream_online ?? true }]
+      }))
+      if (active) {
+        setCameraStates((current) => ({
+          ...current,
+          ...Object.fromEntries(results),
+        }))
+        setError('')
+      }
     }
-  }, [recordingState])
+    load().catch((fetchError) => setError(fetchError.message))
+    const id = setInterval(() => load().catch((fetchError) => setError(fetchError.message)), POLL_INTERVAL_MS)
+    return () => {
+      active = false
+      clearInterval(id)
+    }
+  }, [cameras])
 
-  const handleDelete = useCallback(async (name) => {
-    if (isBatchDeleting) {
-      setIsBatchDeleting(false)
-    } else {
-      if (!confirm(`Delete ${name}? This cannot be undone.`)) return
+  useEffect(() => {
+    if (!selectedCameraId || showFavoritesOnly) return undefined
+    let active = true
+    const load = async () => {
       try {
-        const res = await fetch(withToken(`/api/clips/${name}`), { method: 'DELETE' })
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        setFavorites(prev => prev.filter(f => f.name !== name))
-        fetchClips(page)
-      } catch (e) {
-        alert(`Failed to delete: ${e.message}`)
+        const response = await fetch(withCamera(`/api/clips?page=${page}`, selectedCameraId))
+        if (!response.ok) throw new Error(`Could not load clips (HTTP ${response.status})`)
+        const data = await response.json()
+        if (!active) return
+        if (page > data.total_pages && data.total_pages > 0) {
+          setPage(data.total_pages)
+          return
+        }
+        setClips(data.clips)
+        setTotal(data.total)
+        setTotalPages(Math.max(1, data.total_pages))
+        setError('')
+      } catch (fetchError) {
+        if (active) setError(fetchError.message)
       }
     }
-  }, [isBatchDeleting, page, fetchClips])
-
-  const confirmBatchDelete = useCallback(async () => {
-    if (!confirm('Delete all selected clips? This cannot be undone.')) return
-    try {
-      const toDelete = Array.from(markedForBatchDelete.values())
-      const res = await fetch(withToken('/api/clips/batch_delete'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ delete: toDelete }),
-      })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const data = await res.json()
-      setIsBatchDeleting(false)
-      setMarkedForBatchDelete(new Set())
-      // Clean up deleted items from favorites
-      const deletedSet = new Set(toDelete)
-      setFavorites(prev => prev.filter(f => !deletedSet.has(f.name)))
-      fetchClips(page)
-    } catch (e) {
-      alert(`Failed to delete: ${e.message}`)
+    load()
+    const id = setInterval(load, POLL_INTERVAL_MS)
+    const query = page === 1 ? '' : `?page=${page}`
+    window.history.replaceState(null, '', `/${query}`)
+    return () => {
+      active = false
+      clearInterval(id)
     }
-  }, [markedForBatchDelete, page, fetchClips])
+  }, [selectedCameraId, page, showFavoritesOnly])
 
-  const handleDeleteAllNonFavorited = useCallback(async () => {
-    if (!confirm('Delete non-favorited clips on this page? This cannot be undone.')) return
-    try {
-      console.debug('DeleteNonFav: clips', clips)
-      console.debug('DeleteNonFav: favorites', favorites)
-      const favSet = new Set(favorites.map(f => f.name))
-      const nonFavs = clips.filter(c => !favSet.has(c && c.name))
-      console.debug('DeleteNonFav: nonFavs', nonFavs)
-      const toDelete = nonFavs.map(c => (c && c.name) || c)
-      if (toDelete.length === 0) {
-        alert('No non-favorited clips on this page to delete.')
-        return
-      }
-      const res = await fetch(withToken('/api/clips/batch_delete'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ delete: toDelete }),
-      })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const data = await res.json()
-      alert(`Deleted ${data.deleted.length} clips.`)
-      const deletedSet = new Set(toDelete)
-      setFavorites(prev => prev.filter(f => !deletedSet.has(f.name)))
-      fetchClips(page)
-    } catch (e) {
-      alert(`Failed to delete non-favorited: ${e.message}`)
-    }
-  }, [favorites, clips, page, fetchClips])
+  const toggleFavorite = useCallback((clip) => {
+    if (!selectedCamera) return
+    const withCameraId = { ...clip, cameraId: selectedCamera.id }
+    const key = favoriteKey(withCameraId, cameras)
+    setFavorites((previous) => previous.some((item) => favoriteKey(item, cameras) === key)
+      ? previous.filter((item) => favoriteKey(item, cameras) !== key)
+      : [...previous, withCameraId])
+  }, [selectedCamera, cameras])
 
-  useEffect(() => {
-    fetchRecordingState()
+  const toggleMarkForBatchDelete = useCallback((name) => {
+    setMarkedForBatchDelete((previous) => {
+      const next = new Set(previous)
+      if (next.has(name)) next.delete(name)
+      else next.add(name)
+      return next
+    })
   }, [])
 
-  useEffect(() => {
-    fetchClips(page)
-    const url = page === 1 ? '/' : `/?page=${page}`
-    window.history.replaceState(null, '', url)
-  }, [page, fetchClips])
+  const updateCameraState = (cameraId, update) => {
+    setCameraStates((current) => ({
+      ...current,
+      [cameraId]: { ...current[cameraId], ...update },
+    }))
+  }
 
-  useEffect(() => {
-    let mounted = true
-    const fetchRotation = async () => {
-      try {
-        const res = await fetch(withToken('/api/rotation'))
-        if (!res.ok) return
-        const data = await res.json()
-        if (mounted && typeof data.rotation === 'number') setRotation(data.rotation)
-      } catch (e) {
-        console.debug('Failed to fetch rotation', e)
-      } finally {
-        if (mounted) setRotationLoading(false)
-      }
-    }
-    fetchRotation()
-    return () => { mounted = false }
-  }, [])
-
-  const saveRotation = async (value) => {
+  const toggleRecording = async (camera) => {
+    const current = cameraStates[camera.id]?.recording_enabled === true
     try {
-      setRotationSaving(true)
-      const res = await fetch(withToken('/api/rotation'), {
+      const response = await fetch(withCamera('/api/recording', camera.id), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !current }),
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const data = await response.json()
+      updateCameraState(camera.id, { recording_enabled: data.recording_enabled })
+      setError('')
+    } catch (requestError) {
+      setError(`Could not update ${camera.name} recording: ${requestError.message}`)
+    }
+  }
+
+  const saveRotation = async (camera, value) => {
+    updateCameraState(camera.id, { rotation: value })
+    try {
+      const response = await fetch(withCamera('/api/rotation', camera.id), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rotation: value }),
       })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    } catch (e) {
-      alert(`Failed to save rotation: ${e.message}`)
-    } finally {
-      setRotationSaving(false)
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      setError('')
+    } catch (requestError) {
+      setError(`Could not save ${camera.name} rotation: ${requestError.message}`)
+      refreshCameraStates().catch((fetchError) => setError(fetchError.message))
     }
   }
 
-  useEffect(() => {
-    const id = setInterval(() => fetchClips(page), POLL_INTERVAL_MS)
-    return () => clearInterval(id)
-  }, [page, fetchClips])
+  const handleDelete = async (name) => {
+    if (!selectedCamera) return
+    if (isBatchDeleting) {
+      setIsBatchDeleting(false)
+      return
+    }
+    if (!confirm(`Delete ${name}? This cannot be undone.`)) return
+    try {
+      const response = await fetch(withCamera(`/api/clips/${encodeURIComponent(name)}`, selectedCamera.id), {
+        method: 'DELETE',
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const key = `${selectedCamera.id}:${name}`
+      setFavorites((previous) => previous.filter((clip) => favoriteKey(clip, cameras) !== key))
+      fetchClips(page)
+    } catch (requestError) {
+      setError(`Failed to delete clip: ${requestError.message}`)
+    }
+  }
 
-  const favNames = new Set(favorites.map(f => f.name))
-  const nonFavoritesOnPage = clips.filter(c => !favNames.has(c.name)).length
-  const liveStyles = rotationStyles(rotation, liveAspect)
+  const deleteClips = async (names, message) => {
+    if (!selectedCamera || names.length === 0) return
+    if (!confirm(message)) return
+    try {
+      const response = await fetch(withCamera('/api/clips/batch_delete', selectedCamera.id), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ delete: names }),
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const data = await response.json()
+      const deleted = new Set(data.deleted.map((name) => `${selectedCamera.id}:${name}`))
+      setFavorites((previous) => previous.filter((clip) => !deleted.has(favoriteKey(clip, cameras))))
+      setIsBatchDeleting(false)
+      setMarkedForBatchDelete(new Set())
+      fetchClips(page)
+      return data.deleted.length
+    } catch (requestError) {
+      setError(`Failed to delete clips: ${requestError.message}`)
+      return 0
+    }
+  }
+
+  const confirmBatchDelete = () => deleteClips(
+    Array.from(markedForBatchDelete),
+    'Delete all selected clips? This cannot be undone.',
+  )
+
+  const deleteNonFavorites = () => {
+    const favoriteNames = new Set(favorites.map((clip) => favoriteKey(clip, cameras)))
+    const names = clips
+      .filter((clip) => !favoriteNames.has(`${selectedCameraId}:${clip.name}`))
+      .map((clip) => clip.name)
+    return deleteClips(names, 'Delete non-favorited clips on this page? This cannot be undone.')
+  }
+
+  const visibleClips = useMemo(() => {
+    if (!showFavoritesOnly || !selectedCamera) return clips
+    return favorites.filter((clip) => (clip.cameraId || cameras[0]?.id || 'default') === selectedCamera.id)
+  }, [showFavoritesOnly, selectedCamera, favorites, cameras, clips])
+
+  const selectedFavoriteNames = new Set(
+    favorites
+      .filter((clip) => (clip.cameraId || cameras[0]?.id || 'default') === selectedCameraId)
+      .map((clip) => clip.name),
+  )
+  const nonFavoritesOnPage = clips.filter((clip) => !selectedFavoriteNames.has(clip.name)).length
+  const multiCamera = cameras.length > 1
 
   return (
-    <div className="app">
-      <section className="logo">
-        <img style={{ width: '64px', height: 'auto', borderRadius: '100%' }} src={logo} alt="Logo" />
-        <h1>Bird cam</h1>
-      </section>
-      <section className="live-wrap">
-        <h2>Live</h2>
-        <div style={{ ...liveStyles.wrapper, background: '#000', borderRadius: '4px' }}>
-          <img
-            className="live"
-            style={liveStyles.media}
-            src={withToken("/stream.mjpg")}
-            alt="Live feed"
-            onLoad={(e) => {
-              const { naturalWidth: w, naturalHeight: h } = e.currentTarget
-              if (w && h) setLiveAspect(w / h)
-            }}
-          />
+    <div className="app-shell">
+      <header className="topbar">
+        <a className="brand" href="/" aria-label="Birdcam home">
+          <img src={logo} alt="" />
+          <span>Birdcam</span>
+        </a>
+        <div className="topbar-meta">
+          <span className="system-dot" />
+          <span>{cameras.length || '—'} {cameras.length === 1 ? 'camera' : 'cameras'}</span>
         </div>
-        <div className="rotation-control" style={{ marginTop: '8px' }}>
-          <label style={{ marginRight: '8px' }}>Rotation:</label>
-          <select
-            value={rotation}
-            onChange={(e) => {
-              const v = parseInt(e.target.value, 10)
-              setRotation(v)      // rotate the view immediately
-              saveRotation(v)     // persist so it sticks across refreshes / other viewers
-            }}
-            disabled={rotationLoading || rotationSaving}
-          >
-            <option value={0}>0°</option>
-            <option value={90}>90°</option>
-            <option value={180}>180°</option>
-            <option value={270}>270°</option>
-          </select>
-          <button className="btn" style={{ marginLeft: '8px' }} onClick={toggleRecording} >
-            {recordingState ? 'Stop Recording' : 'Start Recording'}
-          </button>
-        </div>
-      </section>
-      <section className="clips-section">
-        <div className="actions">
-          <div className="clips-title">
-            <h2>{showFavoritesOnly ? 'Favorites' : 'Clips'}</h2>
-            <h3>{showFavoritesOnly ? `${favorites.length} favorites` : `${total} clips`}</h3>
-          </div>
-          {!showFavoritesOnly && <Pagination page={page} totalPages={totalPages} setPage={setPage} />}
-          <div className="btns">
-            <button className={`btn favorite-btn${showFavoritesOnly ? ' active' : ''}`} onClick={() => setShowFavoritesOnly(!showFavoritesOnly)}>
-              {showFavoritesOnly ? 'Show All' : 'Show Favorites'}
-            </button>
-            <div className="deletes">
-              <button
-                className="btn delete-btn"
-                onClick={handleDeleteAllNonFavorited}
-                disabled={nonFavoritesOnPage === 0}
-                title={nonFavoritesOnPage === 0 ? 'No non-favorites on this page' : 'Delete non-favorites on this page'}
-              >
-                Delete Non-Favorites
-              </button>
-              {isBatchDeleting && (
-                <button className="btn delete-btn" onClick={confirmBatchDelete} disabled={markedForBatchDelete.size === 0}>
-                  Confirm Batch Delete
-                </button>
+      </header>
+
+      <main>
+        {error && <div className="notice" role="status">{error}</div>}
+        <section className="live-section" aria-labelledby="live-heading">
+          <div className="section-heading live-heading">
+            <div>
+              <p className="eyebrow">MONITORING</p>
+              <h1 id="live-heading">Live view</h1>
+              <p className="section-description">A clear view of what’s happening right now.</p>
+            </div>
+            <div className="view-tools">
+              {multiCamera && (
+                <div className="view-switch" role="group" aria-label="Live view layout">
+                  <button
+                    className={viewMode === 'single' ? 'selected' : ''}
+                    onClick={() => setViewMode('single')}
+                    aria-pressed={viewMode === 'single'}
+                  >
+                    Focus
+                  </button>
+                  <button
+                    className={viewMode === 'grid' ? 'selected' : ''}
+                    onClick={() => setViewMode('grid')}
+                    aria-pressed={viewMode === 'grid'}
+                  >
+                    Multi-view
+                  </button>
+                </div>
               )}
-              <button className={`btn${isBatchDeleting ? ' active' : ' delete-btn'}`} onClick={() => setIsBatchDeleting(!isBatchDeleting)}>
-                {isBatchDeleting ? 'Exit Delete' : 'Batch Delete'}
-              </button>
+              {viewMode === 'single' && multiCamera && (
+                <label className="camera-select-wrap">
+                  <span className="sr-only">Choose camera</span>
+                  <select
+                    className="camera-select"
+                    value={selectedCameraId}
+                    onChange={(event) => {
+                      setSelectedCameraId(event.target.value)
+                      setPage(1)
+                    }}
+                  >
+                    {cameras.map((camera) => <option key={camera.id} value={camera.id}>{camera.name}</option>)}
+                  </select>
+                </label>
+              )}
             </div>
           </div>
-        </div>
-        <div className="clips">
-          {showFavoritesOnly ? (
-            favorites.length === 0 ? (
-              <p className="empty">No favorites yet.</p>
-            ) : (
-              favorites.map((clip) => (
-                <ClipCard
-                  key={clip.name}
-                  clip={clip}
-                  onDelete={handleDelete}
-                  isBatchDeleting={isBatchDeleting}
-                  toggleMarkForBatchDelete={toggleMarkForBatchDelete}
-                  markedForBatchDelete={markedForBatchDelete.has(clip.name)}
-                  isFavorite={true}
-                  toggleFavorite={toggleFavorite}
-                  rotation={rotation}
-                />
-              ))
-            )
+
+          {cameras.length === 0 ? (
+            <div className="loading-panel">Connecting to cameras…</div>
           ) : (
-            clips.length === 0 ? (
-              <p className="empty">No clips yet.</p>
-            ) : (
-              clips.map((clip) => (
+            <div className={`stream-layout ${viewMode === 'grid' && multiCamera ? 'multi-view' : 'single-view'}`}>
+              {(viewMode === 'grid' && multiCamera ? cameras : [selectedCamera]).filter(Boolean).map((camera) => (
+                <StreamTile
+                  key={camera.id}
+                  camera={camera}
+                  status={cameraStates[camera.id]}
+                  focused={camera.id === selectedCameraId}
+                  onFocus={(id) => {
+                    setSelectedCameraId(id)
+                    setPage(1)
+                    setViewMode('single')
+                  }}
+                />
+              ))}
+            </div>
+          )}
+
+          {selectedCamera && (
+            <div className="camera-toolbar">
+              <div className="camera-toolbar-title">
+                <span className="toolbar-camera-name">{selectedCamera.name}</span>
+                <span className="toolbar-caption">Camera controls</span>
+              </div>
+              <label className="control-field">
+                <span>Orientation</span>
+                <select
+                  value={selectedStatus?.rotation ?? 0}
+                  onChange={(event) => saveRotation(selectedCamera, Number(event.target.value))}
+                >
+                  <option value={0}>0°</option>
+                  <option value={90}>90°</option>
+                  <option value={180}>180°</option>
+                  <option value={270}>270°</option>
+                </select>
+              </label>
+              <button
+                className={`button ${selectedStatus?.recording_enabled ? 'button-danger' : 'button-primary'}`}
+                onClick={() => toggleRecording(selectedCamera)}
+                disabled={!selectedStatus}
+              >
+                <span className="record-button-dot" />
+                {selectedStatus?.recording_enabled ? 'Stop recording' : 'Start recording'}
+              </button>
+            </div>
+          )}
+        </section>
+
+        <section className="clips-section" aria-labelledby="clips-heading">
+          <div className="section-heading archive-heading">
+            <div>
+              <p className="eyebrow">MOTION CAPTURES</p>
+              <h2 id="clips-heading">{showFavoritesOnly ? 'Favorites' : 'Clip library'}</h2>
+              <p className="section-description">
+                {selectedCamera?.name || 'Camera'} · {showFavoritesOnly
+                  ? `${visibleClips.length} saved favorites`
+                  : `${total} ${total === 1 ? 'clip' : 'clips'}`}
+              </p>
+            </div>
+            <div className="archive-actions">
+              <button
+                className={`button button-subtle${showFavoritesOnly ? ' selected' : ''}`}
+                onClick={() => setShowFavoritesOnly((value) => !value)}
+              >
+                {showFavoritesOnly ? 'All clips' : 'Favorites'}
+              </button>
+              {!showFavoritesOnly && (
+                <button
+                  className="button button-subtle"
+                  onClick={deleteNonFavorites}
+                  disabled={nonFavoritesOnPage === 0}
+                >
+                  Delete non-favorites
+                </button>
+              )}
+              {!showFavoritesOnly && (
+                <button
+                  className={`button ${isBatchDeleting ? 'button-danger' : 'button-subtle'}`}
+                  onClick={() => {
+                    setIsBatchDeleting((value) => !value)
+                    setMarkedForBatchDelete(new Set())
+                  }}
+                >
+                  {isBatchDeleting ? 'Cancel selection' : 'Select clips'}
+                </button>
+              )}
+              {isBatchDeleting && (
+                <button
+                  className="button button-danger"
+                  onClick={confirmBatchDelete}
+                  disabled={markedForBatchDelete.size === 0}
+                >
+                  Delete selected ({markedForBatchDelete.size})
+                </button>
+              )}
+            </div>
+          </div>
+
+          {!showFavoritesOnly && (
+            <div className="archive-pagination">
+              <Pagination page={page} totalPages={totalPages} setPage={setPage} />
+            </div>
+          )}
+          {visibleClips.length === 0 ? (
+            <div className="empty-panel">
+              <span className="empty-icon">◷</span>
+              <h3>{showFavoritesOnly ? 'No favorites yet' : 'No clips yet'}</h3>
+              <p>{showFavoritesOnly ? 'Save clips with the star button to find them here.' : 'Motion clips from this camera will appear here.'}</p>
+            </div>
+          ) : (
+            <div className="clips-grid">
+              {visibleClips.map((clip) => (
                 <ClipCard
-                  key={clip.name}
+                  key={`${selectedCameraId}:${clip.name}`}
                   clip={clip}
+                  cameraId={selectedCameraId}
                   onDelete={handleDelete}
                   isBatchDeleting={isBatchDeleting}
                   toggleMarkForBatchDelete={toggleMarkForBatchDelete}
                   markedForBatchDelete={markedForBatchDelete.has(clip.name)}
-                  isFavorite={favorites.some(f => f.name === clip.name)}
+                  isFavorite={selectedFavoriteNames.has(clip.name)}
                   toggleFavorite={toggleFavorite}
-                  rotation={rotation}
+                  rotation={selectedStatus?.rotation ?? 0}
                 />
-              ))
-            )
+              ))}
+            </div>
           )}
-        </div>
-        {!showFavoritesOnly && <Pagination page={page} totalPages={totalPages} setPage={setPage} />}
-      </section>
+          {!showFavoritesOnly && (
+            <div className="archive-pagination bottom-pagination">
+              <Pagination page={page} totalPages={totalPages} setPage={setPage} />
+            </div>
+          )}
+        </section>
+      </main>
+      <footer className="site-footer">Birdcam <span>·</span> local camera viewer</footer>
     </div>
   )
 }

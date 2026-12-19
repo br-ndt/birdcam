@@ -101,3 +101,16 @@ journalctl -fu birdcam.service # follow logs
 Take a look in the `frontend` dir if you want a little view for the livestream as well as your captured clips.
 
 Happy birdcamming!
+
+## RTSP recorder
+
+For one or more MediaMTX camera nodes, configure the recorder with one `[[cameras]]` block per
+feed in `/etc/birdcam/config.toml`. Start from
+[`deploy/recorder/config.example.toml`](deploy/recorder/config.example.toml); each camera needs
+a unique lowercase `id`, a display `name`, and an `rtsp_main` URL. `rtsp_audio` is optional.
+The existing top-level `rtsp_main` and `rtsp_audio` settings remain supported for a single camera.
+
+The `birdcam-recorder` service starts an ingest loop per configured camera. The viewer provides
+single-camera focus and a responsive multi-view grid; recording controls, rotation, and clip
+libraries are scoped to the selected camera. The first configured camera keeps using the existing
+`captures/` files, while additional cameras use `captures/<id>/`.
